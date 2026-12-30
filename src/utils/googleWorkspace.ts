@@ -1421,6 +1421,8 @@ export async function fetchDriveFolderInfo(
   folderName?: string | null;
   webViewLink?: string;
   error?: string;
+  /** Motivo exacto si no se pudo leer el nombre (respuesta de Drive o falta de credenciales) */
+  reason?: string;
 }> {
   if (!folderUrlOrId || !folderUrlOrId.trim()) {
     return { success: false, error: 'URL o ID de carpeta vacío' };
@@ -1447,6 +1449,28 @@ export async function fetchDriveFolderInfo(
   }
 
   return { success: false, error: 'No se pudo obtener información de la carpeta' };
+}
+
+export interface DriveDiagnostics {
+  configured: boolean;
+  error?: string;
+  /** Cuenta institucional con la que el servidor usa Drive */
+  account?: string | null;
+  scopes?: string[];
+  canReadAnyFolder?: boolean;
+  /** El token solo permite tocar los archivos que crea la app (drive.file) */
+  onlyAppFiles?: boolean;
+}
+
+/** Con qué cuenta y permisos usa Drive el servidor (solo Administración) */
+export async function fetchDriveDiagnostics(): Promise<DriveDiagnostics | null> {
+  try {
+    const res = await authFetch('/api/drive/diagnostics');
+    if (!res.ok || !(res.headers.get('content-type') || '').includes('application/json')) return null;
+    return (await res.json()) as DriveDiagnostics;
+  } catch {
+    return null;
+  }
 }
 
 /**

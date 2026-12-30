@@ -23,7 +23,20 @@ import {
   extractDriveFolderId,
   getPaymentsFolderTarget,
   DEFAULT_PAYMENTS_FOLDER_NAME,
+  fetchDriveDiagnostics,
+  DriveDiagnostics,
 } from '../utils/googleWorkspace';
+
+/** Explica, con la cuenta y los permisos del servidor, por qué no puede leer las carpetas */
+function explainDriveAccess(diag: DriveDiagnostics | null, reason: string): string {
+  if (!diag) return `Motivo: ${reason}.`;
+  if (!diag.configured) return `El servidor no puede usar Google Drive: ${diag.error || reason}.`;
+  const who = diag.account ? `la cuenta ${diag.account}` : 'la cuenta institucional configurada en el servidor';
+  if (diag.onlyAppFiles) {
+    return `El servidor usa Drive con ${who}, que tiene permiso solo sobre los archivos que crea la app (drive.file): no puede leer carpetas creadas a mano. Hay que generar de nuevo el GOOGLE_REFRESH_TOKEN con el permiso de Drive completo. (Motivo: ${reason}.)`;
+  }
+  return `El servidor usa Drive con ${who}: esas carpetas tienen que estar compartidas con esa cuenta (alcanza con permiso de lector) o estar en una unidad compartida donde sea miembro. (Motivo: ${reason}.)`;
+}
 
 interface CostCentersViewProps {
   costCenters: CostCenter[];
@@ -384,16 +397,18 @@ export function CostCentersView({
       });
   };
 
-  /** Nombre real de la carpeta en Drive para un enlace (null si no se pudo leer) */
-  const readFolderName = async (url: string): Promise<string | null> => {
-    if (!extractDriveFolderId(url)) return null;
+  /** Nombre real de la carpeta en Drive para un enlace (name null y el motivo si no se pudo leer) */
+  const readFolderNameDetailed = async (url: string): Promise<{ name: string | null; reason: string }> => {
+    if (!extractDriveFolderId(url)) return { name: null, reason: 'el enlace no es de una carpeta de Drive' };
     try {
       const info = await fetchDriveFolderInfo(url);
-      return info.success && info.folderName ? info.folderName : null;
+      if (info.success && info.folderName) return { name: info.folderName, reason: '' };
+      return { name: null, reason: info.reason || info.error || 'Drive no devolvió el nombre' };
     } catch {
-      return null;
+      return { name: null, reason: 'no se pudo contactar al servidor' };
     }
   };
+  const readFolderName = async (url: string): Promise<string | null> => (await readFolderNameDetailed(url)).name;
 
   // Arreglo para los centros que ya quedaron con el enlace nuevo y el nombre viejo (o con el ID
   // de la carpeta anterior guardado): lee el nombre de cada carpeta en Drive y actualiza.
@@ -402,14 +417,16 @@ export function CostCentersView({
     setFolderNotice(null);
     const updated: string[] = [];
     const failed: string[] = [];
+    const reasons = new Map<string, number>();
     try {
       for (const raw of costCenters) {
         const cc = sanitizeCostCenter(raw);
         const urlFolderId = extractDriveFolderId(cc.driveUrl);
         if (!urlFolderId) continue;
-        const name = await readFolderName(cc.driveUrl || '');
+        const { name, reason } = await readFolderNameDetailed(cc.driveUrl || '');
         if (!name) {
           failed.push(cc.name);
+          reasons.set(reason, (reasons.get(reason) || 0) + 1);
           continue;
         }
         const staleId = Boolean(raw.driveFolderId) && raw.driveFolderId !== urlFolderId;
@@ -418,14 +435,19 @@ export function CostCentersView({
           updated.push(`${cc.name} → ${name}`);
         }
       }
-      const parts = [
-        updated.length > 0
-          ? `Se actualizaron ${updated.length}: ${updated.join(' · ')}.`
-          : 'Todos los nombres ya coincidían con Drive.',
-      ];
+      const checked = updated.length + failed.length;
+      const parts: string[] = [];
+      if (updated.length > 0) parts.push(`Se actualizaron ${updated.length}: ${updated.join(' · ')}.`);
+      else if (failed.length < checked) parts.push('Los nombres que se pudieron leer ya coincidían con Drive.');
       if (failed.length > 0) {
+        const mainReason = Array.from(reasons.entries()).sort((a, b) => b[1] - a[1])[0]?.[0] || 'desconocido';
+        const diag = await fetchDriveDiagnostics();
         parts.push(
-          `No se pudo leer la carpeta de ${failed.length} (${failed.join(', ')}): revisá que el enlace sea correcto y que la cuenta institucional tenga acceso.`
+          `${
+            failed.length === checked
+              ? `No se pudo leer ninguna carpeta (${failed.length} centros de costos)`
+              : `No se pudo leer la carpeta de ${failed.length}: ${failed.join(', ')}`
+          }. ${explainDriveAccess(diag, mainReason)}`
         );
       }
       setFolderNotice({ tone: failed.length > 0 ? 'warn' : 'ok', text: parts.join(' ') });
@@ -538,10 +560,11 @@ export function CostCentersView({
     let nameWarning: string | null = null;
     if (cleanUrl && extractDriveFolderId(cleanUrl) && editFolderFromUrl !== cleanUrl) {
       setSavingEditId(cc.id);
-      const name = await readFolderName(cleanUrl);
+      const { name, reason } = await readFolderNameDetailed(cleanUrl);
       if (name) finalFolder = name;
       else {
-        nameWarning = `Se guardó el enlace nuevo de "${cleanName}", pero no se pudo leer el nombre de la carpeta en Drive y quedó "${finalFolder}". Revisá que el enlace sea correcto y que la cuenta institucional tenga acceso, y usá «Actualizar nombres desde Drive».`;
+        const diag = await fetchDriveDiagnostics();
+        nameWarning = `Se guardó el enlace nuevo de "${cleanName}", pero no se pudo leer el nombre de la carpeta en Drive y quedó "${finalFolder}". ${explainDriveAccess(diag, reason)}`;
       }
     }
 
