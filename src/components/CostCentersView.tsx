@@ -1,4 +1,4 @@
-import React, { useState, useMemo, useEffect } from 'react';
+import React, { useState, useMemo, useEffect, useRef } from 'react';
 import {
   FolderKanban,
   Plus,
@@ -13,6 +13,7 @@ import {
   Loader2,
   FolderCheck,
   Landmark,
+  RefreshCw,
 } from 'lucide-react';
 import { CostCenter, Expense, DriveSettings } from '../types';
 import { GoogleDriveIcon, GoogleDriveLinkButton } from './GoogleDriveIcon';
@@ -94,10 +95,16 @@ function PaymentsFolderSettings({ driveSettings, onSave }: PaymentsFolderSetting
     if (!onSave) return;
     setIsSaving(true);
     setError(null);
+    // Si el nombre todavía no llegó de Drive, se lee ahora (antes quedaba el nombre por defecto)
+    let folderName = detectedName;
+    if (!folderName) {
+      const info = await fetchDriveFolderInfo(url.trim()).catch(() => null);
+      folderName = info?.success && info.folderName ? info.folderName : null;
+    }
     const ok = await onSave({
       paymentsFolderUrl: url.trim(),
       paymentsFolderId: folderId,
-      paymentsFolderName: detectedName || DEFAULT_PAYMENTS_FOLDER_NAME,
+      paymentsFolderName: folderName || DEFAULT_PAYMENTS_FOLDER_NAME,
     });
     setIsSaving(false);
     if (ok) setIsEditing(false);
@@ -311,6 +318,12 @@ export function CostCentersView({
   const [editDriveUrl, setEditDriveUrl] = useState('');
   const [editNotifyEmails, setEditNotifyEmails] = useState('');
   const [isEditLoadingFolderInfo, setIsEditLoadingFolderInfo] = useState(false);
+  // Enlace para el que se leyó el nombre de carpeta que se muestra (para no guardar uno viejo)
+  const [editFolderFromUrl, setEditFolderFromUrl] = useState('');
+  const editUrlRequestRef = useRef('');
+  // Aviso del resultado de leer nombres de carpetas en Drive
+  const [folderNotice, setFolderNotice] = useState<{ tone: 'ok' | 'warn'; text: string } | null>(null);
+  const [isRefreshingFolders, setIsRefreshingFolders] = useState(false);
 
   const [copiedCode, setCopiedCode] = useState<string | null>(null);
   const [costCenterToDelete, setCostCenterToDelete] = useState<CostCenter | null>(null);
@@ -347,21 +360,77 @@ export function CostCentersView({
     };
   }, [newDriveUrl]);
 
-  // Auto-detect folder name for edit mode when URL changes
-  const handleEditUrlChange = async (url: string) => {
+  // Al cambiar el enlace en la edición, se lee el nombre de la carpeta en Drive. Solo vale la
+  // respuesta del último enlace escrito (si se pega otro mientras tanto, la anterior se descarta).
+  const handleEditUrlChange = (url: string) => {
     setEditDriveUrl(url);
-    if (url && url.length > 15) {
-      setIsEditLoadingFolderInfo(true);
-      try {
-        const info = await fetchDriveFolderInfo(url);
+    editUrlRequestRef.current = url;
+    if (!extractDriveFolderId(url)) {
+      setIsEditLoadingFolderInfo(false);
+      return;
+    }
+    setIsEditLoadingFolderInfo(true);
+    fetchDriveFolderInfo(url)
+      .then((info) => {
+        if (editUrlRequestRef.current !== url) return;
         if (info.success && info.folderName) {
           setEditDriveFolder(info.folderName);
+          setEditFolderFromUrl(url);
         }
-      } catch (e) {
-        console.warn('Could not auto-fetch edit folder info:', e);
-      } finally {
-        setIsEditLoadingFolderInfo(false);
+      })
+      .catch((e) => console.warn('Could not auto-fetch edit folder info:', e))
+      .finally(() => {
+        if (editUrlRequestRef.current === url) setIsEditLoadingFolderInfo(false);
+      });
+  };
+
+  /** Nombre real de la carpeta en Drive para un enlace (null si no se pudo leer) */
+  const readFolderName = async (url: string): Promise<string | null> => {
+    if (!extractDriveFolderId(url)) return null;
+    try {
+      const info = await fetchDriveFolderInfo(url);
+      return info.success && info.folderName ? info.folderName : null;
+    } catch {
+      return null;
+    }
+  };
+
+  // Arreglo para los centros que ya quedaron con el enlace nuevo y el nombre viejo (o con el ID
+  // de la carpeta anterior guardado): lee el nombre de cada carpeta en Drive y actualiza.
+  const handleRefreshFolderNames = async () => {
+    setIsRefreshingFolders(true);
+    setFolderNotice(null);
+    const updated: string[] = [];
+    const failed: string[] = [];
+    try {
+      for (const raw of costCenters) {
+        const cc = sanitizeCostCenter(raw);
+        const urlFolderId = extractDriveFolderId(cc.driveUrl);
+        if (!urlFolderId) continue;
+        const name = await readFolderName(cc.driveUrl || '');
+        if (!name) {
+          failed.push(cc.name);
+          continue;
+        }
+        const staleId = Boolean(raw.driveFolderId) && raw.driveFolderId !== urlFolderId;
+        if (name !== cc.driveFolder || staleId) {
+          await onUpdateCostCenter({ ...cc, driveFolder: name, driveFolderId: urlFolderId });
+          updated.push(`${cc.name} → ${name}`);
+        }
       }
+      const parts = [
+        updated.length > 0
+          ? `Se actualizaron ${updated.length}: ${updated.join(' · ')}.`
+          : 'Todos los nombres ya coincidían con Drive.',
+      ];
+      if (failed.length > 0) {
+        parts.push(
+          `No se pudo leer la carpeta de ${failed.length} (${failed.join(', ')}): revisá que el enlace sea correcto y que la cuenta institucional tenga acceso.`
+        );
+      }
+      setFolderNotice({ tone: failed.length > 0 ? 'warn' : 'ok', text: parts.join(' ') });
+    } finally {
+      setIsRefreshingFolders(false);
     }
   };
 
@@ -380,11 +449,16 @@ export function CostCentersView({
     e.preventDefault();
     const cleanName = newName.trim();
     const cleanCode = newCode.trim().toUpperCase();
-    const cleanFolder = newDriveFolder.trim() || folderAutoDetected || `${cleanName} 2026`;
     const cleanUrl = newDriveUrl.trim();
     const cleanEmails = newNotifyEmails.trim();
 
     if (!cleanName) return;
+
+    let cleanFolder = newDriveFolder.trim() || folderAutoDetected || '';
+    if (!folderAutoDetected && cleanUrl && extractDriveFolderId(cleanUrl)) {
+      cleanFolder = (await readFolderName(cleanUrl)) || cleanFolder;
+    }
+    cleanFolder = cleanFolder || `${cleanName} 2026`;
 
     const finalFolder = cleanFolder;
     const finalDriveUrl = cleanUrl
@@ -435,6 +509,9 @@ export function CostCentersView({
     setEditName(clean.name);
     setEditDriveFolder(clean.driveFolder || `${clean.name} 2026`);
     setEditDriveUrl(clean.driveUrl || '');
+    setEditFolderFromUrl(clean.driveUrl || '');
+    editUrlRequestRef.current = clean.driveUrl || '';
+    setIsEditLoadingFolderInfo(false);
     setEditNotifyEmails(clean.notifyEmails || clean.ccEmails || '');
   };
 
@@ -450,10 +527,23 @@ export function CostCentersView({
       return;
     }
 
-    const finalFolder = cleanFolder || `${cleanName} 2026`;
+    let finalFolder = cleanFolder || `${cleanName} 2026`;
     const finalDriveUrl = cleanUrl
       ? cleanUrl
       : `https://drive.google.com/drive/search?q=${encodeURIComponent(finalFolder)}`;
+
+    // Enlace nuevo: el nombre tiene que ser el de ESA carpeta. Si todavía no se leyó (se guardó
+    // antes de que respondiera Drive), se lee ahora; si no se puede, se avisa en lugar de dejar
+    // el nombre viejo en silencio.
+    let nameWarning: string | null = null;
+    if (cleanUrl && extractDriveFolderId(cleanUrl) && editFolderFromUrl !== cleanUrl) {
+      setSavingEditId(cc.id);
+      const name = await readFolderName(cleanUrl);
+      if (name) finalFolder = name;
+      else {
+        nameWarning = `Se guardó el enlace nuevo de "${cleanName}", pero no se pudo leer el nombre de la carpeta en Drive y quedó "${finalFolder}". Revisá que el enlace sea correcto y que la cuenta institucional tenga acceso, y usá «Actualizar nombres desde Drive».`;
+      }
+    }
 
     const updated = sanitizeCostCenter({
       ...cc,
@@ -469,6 +559,7 @@ export function CostCentersView({
     try {
       await onUpdateCostCenter(updated);
       setEditingId(null);
+      setFolderNotice(nameWarning ? { tone: 'warn', text: nameWarning } : null);
     } catch (err: any) {
       alert('Error al actualizar centro de costos en Firestore: ' + (err.message || err));
     } finally {
@@ -500,6 +591,16 @@ export function CostCentersView({
 
         <div className="flex flex-wrap items-center gap-2">
           <button
+            type="button"
+            onClick={handleRefreshFolderNames}
+            disabled={isRefreshingFolders}
+            className="px-4 py-2.5 rounded-2xl border border-slate-300 bg-white hover:bg-slate-50 text-slate-700 text-xs sm:text-sm font-bold flex items-center space-x-1.5 shadow-xs transition active:scale-95 cursor-pointer disabled:opacity-60 disabled:cursor-not-allowed shrink-0"
+            title="Lee en Google Drive el nombre de la carpeta de cada centro de costos y lo actualiza si cambió"
+          >
+            {isRefreshingFolders ? <Loader2 className="w-4 h-4 animate-spin" /> : <RefreshCw className="w-4 h-4" />}
+            <span>{isRefreshingFolders ? 'Leyendo carpetas…' : 'Actualizar nombres desde Drive'}</span>
+          </button>
+          <button
             onClick={() => setIsCreating(!isCreating)}
             className="px-4 py-2.5 rounded-2xl bg-indigo-600 hover:bg-indigo-700 text-white text-xs sm:text-sm font-bold flex items-center space-x-1.5 shadow-xs transition active:scale-95 cursor-pointer shrink-0"
           >
@@ -508,6 +609,27 @@ export function CostCentersView({
           </button>
         </div>
       </div>
+
+      {folderNotice && (
+        <div
+          className={`flex items-start gap-2 rounded-2xl border p-3 text-xs ${
+            folderNotice.tone === 'ok'
+              ? 'bg-emerald-50 border-emerald-200 text-emerald-900'
+              : 'bg-amber-50 border-amber-200 text-amber-900'
+          }`}
+        >
+          {folderNotice.tone === 'ok' ? <FolderCheck className="w-4 h-4 shrink-0" /> : <AlertCircle className="w-4 h-4 shrink-0" />}
+          <span className="flex-1">{folderNotice.text}</span>
+          <button
+            type="button"
+            onClick={() => setFolderNotice(null)}
+            className="p-0.5 rounded hover:bg-black/5 cursor-pointer"
+            title="Cerrar"
+          >
+            <X className="w-3.5 h-3.5" />
+          </button>
+        </div>
+      )}
 
       {/* Carpeta única de comprobantes de pago y retenciones (no es un centro de costos) */}
       <PaymentsFolderSettings driveSettings={driveSettings} onSave={onSaveDriveSettings} />
@@ -781,9 +903,14 @@ export function CostCentersView({
                                 className="w-full px-2.5 py-1 rounded-lg border border-indigo-300 text-xs text-slate-700 bg-white focus:outline-none focus:ring-2 focus:ring-indigo-500 font-mono text-[11px]"
                               />
                             </div>
-                            {editDriveFolder && (
+                            {editDriveFolder && editFolderFromUrl === editDriveUrl && (
                               <div className="text-[11px] text-emerald-800 bg-emerald-50 px-2 py-1 rounded border border-emerald-200">
                                 📁 Carpeta en Drive: <strong>{editDriveFolder}</strong>
+                              </div>
+                            )}
+                            {editFolderFromUrl !== editDriveUrl && !isEditLoadingFolderInfo && extractDriveFolderId(editDriveUrl) && (
+                              <div className="text-[11px] text-amber-800 bg-amber-50 px-2 py-1 rounded border border-amber-200">
+                                Todavía no se pudo leer el nombre de esta carpeta en Drive: se vuelve a intentar al guardar.
                               </div>
                             )}
                           </div>

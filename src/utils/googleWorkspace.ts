@@ -238,6 +238,8 @@ export async function uploadReceiptToGoogleDrive(params: {
     explicitFolderId ||
     targetFolder?.id ||
     (targetFolder ? extractDriveFolderId(targetFolder.url) : null) ||
+    // El enlace del centro de costos manda sobre un ID guardado aparte (puede ser de la carpeta vieja)
+    extractDriveFolderId(costCenter?.driveUrl) ||
     costCenter?.driveFolderId ||
     extractDriveFolderId(folderUrl);
 
@@ -389,7 +391,7 @@ export async function replaceReceiptInGoogleDrive(params: {
   const costCenterCode = costCenter?.code || 'GADM';
   const folderName = costCenter?.driveFolder || `${expense.project || 'General'} 2026`;
   const folderUrl = costCenter?.driveUrl || `https://drive.google.com/drive/search?q=${encodeURIComponent(folderName)}`;
-  const folderId = costCenter?.driveFolderId || extractDriveFolderId(folderUrl);
+  const folderId = extractDriveFolderId(costCenter?.driveUrl) || costCenter?.driveFolderId || extractDriveFolderId(folderUrl);
 
   let fileExt = 'png';
   if (newFileName?.toLowerCase().endsWith('.pdf') || newFileBase64.startsWith('data:application/pdf') || newFileBase64.startsWith('JVBERi0')) {
@@ -573,7 +575,7 @@ export async function verifyReceiptsInGoogleDrive(
 
 /** Carpeta de Drive de un centro de costos (ID), si está configurada */
 function costCenterFolderId(costCenter?: CostCenter): string | null {
-  return costCenter?.driveFolderId || extractDriveFolderId(costCenter?.driveUrl) || null;
+  return extractDriveFolderId(costCenter?.driveUrl) || costCenter?.driveFolderId || null;
 }
 
 /** Extensión del archivo ya subido (".pdf", ".jpg"…), para conservarla al renombrar */

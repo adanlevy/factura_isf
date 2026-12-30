@@ -697,12 +697,19 @@ export function sanitizeCostCenter(cc: CostCenter): CostCenter {
 
   const notifyEmails = (cc.notifyEmails || cc.ccEmails || '').trim();
 
+  // El enlace manda: si tiene el ID de una carpeta, ese es el ID de la carpeta del centro. Antes
+  // quedaba guardado el ID viejo al cambiar el enlace (p. ej. la carpeta del año nuevo) y las
+  // facturas/tickets se seguían subiendo a la carpeta anterior.
+  const urlFolderId = (driveUrl || '').match(/\/folders\/([A-Za-z0-9_-]{10,})/)?.[1];
+  const driveFolderId = urlFolderId || cc.driveFolderId || '';
+
   return {
     ...cc,
     id: cc.id || `cc-${Date.now()}`,
     name,
     code,
     driveFolder,
+    driveFolderId,
     driveUrl: driveUrl || `https://drive.google.com/drive/search?q=${encodeURIComponent(driveFolder)}`,
     notifyEmails: notifyEmails || '',
     ccEmails: notifyEmails || '',
