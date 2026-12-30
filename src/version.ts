@@ -2,9 +2,9 @@
  * Application Version & Build Tracking
  * Incremental versioning with semantic release tags and build timestamps.
  */
-export const APP_VERSION = '2.24.1';
-export const APP_BUILD_DATE = '2026.11.25';
-export const APP_BUILD_ID = 'build-20261125-drive-check-error-reasons';
+export const APP_VERSION = '2.25.0';
+export const APP_BUILD_DATE = '2026.12.30';
+export const APP_BUILD_ID = 'build-20261230-cost-center-folder-names';
 
 export interface VersionInfo {
   version: string;

@@ -1203,8 +1203,11 @@ function buildAppDirectory(costCenters: any[], driveSettings: any, users: any[])
   const folderIds = new Set<string>();
   const notifyEmails = new Set<string>();
   for (const cc of costCenters) {
-    const id = (isValidDriveId(cc?.driveFolderId) ? cc.driveFolderId : null) || extractDriveFolderIdFromUrl(cc?.driveUrl);
-    if (id) folderIds.add(id);
+    // Se registran las dos: la del enlace (la vigente) y un ID guardado aparte (p. ej. la carpeta del
+    // año anterior), para que los archivos viejos sigan siendo de una carpeta de la app
+    const urlId = extractDriveFolderIdFromUrl(cc?.driveUrl);
+    if (urlId) folderIds.add(urlId);
+    if (isValidDriveId(cc?.driveFolderId)) folderIds.add(cc.driveFolderId);
     for (const e of splitEmailList([cc?.notifyEmails, cc?.ccEmails])) {
       if (EMAIL_RE.test(e)) notifyEmails.add(e);
     }
