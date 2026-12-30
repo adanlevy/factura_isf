@@ -164,23 +164,31 @@ function writeCollection<T>(collection: string, data: T): boolean {
  * Resolves a centralized Google access token using Master OAuth Refresh Token
  * This allows any user to upload files to Google Drive without requiring individual Google logins.
  */
+// Último motivo por el que no se pudo obtener el token de la cuenta institucional (para diagnóstico)
+let lastCentralAuthError: string | null = null;
+
 async function getCentralizedGoogleAccessToken(): Promise<{ token: string; source: string } | null> {
   const refreshToken = process.env.GOOGLE_REFRESH_TOKEN || process.env.GOOGLE_DRIVE_REFRESH_TOKEN;
   const clientId = process.env.GOOGLE_CLIENT_ID || process.env.GOOGLE_OAUTH_CLIENT_ID;
   const clientSecret = process.env.GOOGLE_CLIENT_SECRET;
 
+  if (!(refreshToken && clientId && clientSecret)) {
+    lastCentralAuthError = "Faltan en el servidor GOOGLE_REFRESH_TOKEN, GOOGLE_CLIENT_ID o GOOGLE_CLIENT_SECRET.";
+  }
   if (refreshToken && clientId && clientSecret) {
     try {
       const oauth2Client = new OAuth2Client(clientId, clientSecret);
       oauth2Client.setCredentials({ refresh_token: refreshToken });
       const tokenRes = await oauth2Client.getAccessToken();
       if (tokenRes && tokenRes.token) {
+        lastCentralAuthError = null;
         return {
           token: tokenRes.token,
           source: "master_refresh_token",
         };
       }
     } catch (e: any) {
+      lastCentralAuthError = `Google rechazó renovar el token de la cuenta institucional: ${e.message}`;
       console.warn("[Google Central Auth] Error refreshing master OAuth token:", e.message);
     }
   }
@@ -2307,6 +2315,46 @@ app.get("/api/drive/status", authenticateFirebaseUser, async (_req, res) => {
   });
 });
 
+// Diagnóstico de la cuenta institucional con la que el servidor usa Drive (solo Administración):
+// qué cuenta es y con qué permisos, para entender por qué no puede ver una carpeta.
+const DRIVE_READ_SCOPES = new Set([
+  "https://www.googleapis.com/auth/drive",
+  "https://www.googleapis.com/auth/drive.readonly",
+  "https://www.googleapis.com/auth/drive.metadata",
+  "https://www.googleapis.com/auth/drive.metadata.readonly",
+]);
+app.get("/api/drive/diagnostics", authenticateFirebaseUser, requireAdminRole, async (_req, res) => {
+  const central = await getCentralizedGoogleAccessToken();
+  if (!central) {
+    return res.json({ configured: false, error: lastCentralAuthError || "El servidor no tiene credenciales de Google Drive." });
+  }
+  let scopes: string[] = [];
+  let account: string | null = null;
+  try {
+    const ti = await fetch(`https://oauth2.googleapis.com/tokeninfo?access_token=${encodeURIComponent(central.token)}`);
+    if (ti.ok) {
+      const info = (await ti.json()) as any;
+      scopes = String(info.scope || "").split(/\s+/).filter(Boolean);
+      account = info.email || null;
+    }
+  } catch {}
+  if (!account) {
+    try {
+      const about = await fetch("https://www.googleapis.com/drive/v3/about?fields=user(emailAddress)", {
+        headers: { Authorization: `Bearer ${central.token}` },
+      });
+      if (about.ok) account = ((await about.json()) as any)?.user?.emailAddress || null;
+    } catch {}
+  }
+  return res.json({
+    configured: true,
+    account,
+    scopes,
+    canReadAnyFolder: scopes.some((sc) => DRIVE_READ_SCOPES.has(sc)),
+    onlyAppFiles: scopes.includes("https://www.googleapis.com/auth/drive.file") && !scopes.some((sc) => DRIVE_READ_SCOPES.has(sc)),
+  });
+});
+
 // --- Lectura de documentos (OCR): Gemini por defecto; Claude si Administración lo eligió en Sistema ---
 interface DocumentOcrResult {
   data: any;
@@ -3790,6 +3838,7 @@ app.all("/api/drive-folder-info", authenticateFirebaseUser, async (req, res) => 
         folderId,
         folderName: null,
         message: "No hay credenciales activas de Google Drive para consultar el nombre de la carpeta.",
+        reason: lastCentralAuthError || "El servidor no tiene credenciales de Google Drive.",
       });
     }
 
@@ -3801,11 +3850,18 @@ app.all("/api/drive-folder-info", authenticateFirebaseUser, async (req, res) => 
     if (!driveRes.ok) {
       const errText = await driveRes.text();
       console.warn(`[DRIVE FOLDER INFO] Could not fetch folder ${folderId}:`, errText);
+      let googleMessage = "";
+      try {
+        googleMessage = JSON.parse(errText)?.error?.message || "";
+      } catch {
+        googleMessage = errText.slice(0, 200);
+      }
       return res.json({
         success: true,
         folderId,
         folderName: null,
         error: "No se pudo obtener el nombre desde Google Drive con los permisos actuales.",
+        reason: `Drive respondió ${driveRes.status}${googleMessage ? `: ${googleMessage}` : ""}`,
       });
     }
 
